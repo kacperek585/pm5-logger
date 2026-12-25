@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Krzywa siły PM5</title>
+<style>
+:root{--bg:#eef3f5;--ink:#0d2b3a;--line:#c3d3da;--hot:#d22f4b;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#0b2230;--ink:#e7f1f4;--line:#27485a;--hot:#ff6b81;color-scheme:dark}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px 32px}
+h1{font-size:1.2rem;margin:0 0 12px}
+button{font:inherit;padding:12px 16px;border:1.5px solid var(--ink);border-radius:6px;background:none;color:var(--ink);margin:0 6px 6px 0}
+button:disabled{opacity:.35}
+canvas{width:100%;height:45vh;border-bottom:2px solid var(--line)}
+#m{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:14px 0}
+#m b{display:block;font-size:1.8rem;font-variant-numeric:tabular-nums}
+li{margin-bottom:12px}
+</style>
+</head>
+<body>
+<h1>Krzywa siły PM5</h1>
+<button id="go">Połącz i nagrywaj</button><button id="stop" disabled>Zakończ</button>
+<p id="st" role="status">Zamknij ErgData, potem naciśnij „Połącz i nagrywaj”.</p>
+<canvas id="c"></canvas>
+<div id="m"></div>
+<h1>Zapisane treningi</h1>
+<ul id="h"></ul>
+<script>
+const U=x=>`ce06${x}-43e5-11e4-916c-0800200c9a66`;
+const CH=['0031','0032','0035','0036','0037','0038','0039','003a','003d'];
+const $=id=>document.getElementById(id);
+let db,dev,sid=null,buf=[],timer,live;
+const say=t=>$('st').textContent=t;
+
+const open=new Promise((ok,no)=>{const r=indexedDB.open('pm5',1);
+ r.onupgradeneeded=()=>{r.result.createObjectStore('s',{keyPath:'id'});r.result.createObjectStore('p',{autoIncrement:true}).createIndex('sid','sid')};
+ r.onsuccess=()=>ok(db=r.result);r.onerror=()=>no(r.error)});
+const req=(store,mode,fn)=>new Promise((ok,no)=>{const t=db.transaction(store,mode),r=fn(t.objectStore(store));t.oncomplete=()=>ok(r.result);t.onerror=t.onabort=()=>no(t.error)});
+
+// Jeden dekoder dla podglądu na żywo i eksportu
+function decoder(){
+ const d={strokes:new Map,curves:[],now:{}};let part=null;
+ d.feed=(t,c,hex)=>{
+  const b=hex.match(/../g).map(x=>parseInt(x,16));
+  const n=(i,l)=>{let v=0;for(let k=l-1;k>=0;k--)v=v*256+b[i+k];return v};
+  const stroke=k=>{if(!d.strokes.has(k))d.strokes.set(k,{stroke:k,ms:t});return d.strokes.get(k)};
+  if(c=='0031'&&b.length>=19)Object.assign(d.now,{dist:n(3,3)/10,time:n(0,3)/100,drag:b[18]});
+  if(c=='0032'&&b.length>=9)Object.assign(d.now,{spm:b[5],hr:b[6]==255?'':b[6],pace:n(7,2)/100});
+  if(c=='0035'&&b.length>=20){const k=n(18,2);Object.assign(stroke(k),{time_s:n(0,3)/100,distance_m:n(3,3)/10,drive_length_m:b[6]/100,drive_time_s:b[7]/100,recovery_s:n(8,2)/100,stroke_distance_m:n(10,2)/100,peak_force_lbf:n(12,2)/10,avg_force_lbf:n(14,2)/10,work_J:n(16,2)/10,spm:d.now.spm,pace_s500:d.now.pace,hr:d.now.hr,drag:d.now.drag});d.last=k}
+  if(c=='0036'&&b.length>=9){const k=n(7,2);Object.assign(stroke(k),{power_W:n(3,2),cal_per_h:n(5,2)})}
+  if(c=='003d'&&b.length>=2){
+   const total=b[0]>>4,words=b[0]&15,seq=b[1];
+   if(!part||seq<=part.seq)part={seq:-1,got:0,v:[]};
+   part.seq=seq;part.got++;
+   for(let i=0;i<words&&3+2*i<b.length;i++)part.v.push(n(2+2*i,2));
+   if(part.got>=total){d.curves.push({ms:t,stroke:d.last??null,values:part.v});part=null;return true}
+  }
+ };
+ return d;
+}
+
+function draw(v,prev){
+ const c=$('c'),w=c.width=c.clientWidth*2,h=c.height=c.clientHeight*2,g=c.getContext('2d');
+ const s=getComputedStyle(document.body),max=Math.max(100,...v,...prev);
+ [[prev,'--line'],[v,'--hot']].forEach(([a,col])=>{g.beginPath();a.forEach((y,i)=>g.lineTo(i/Math.max(1,a.length-1)*w,h-y/max*(h-20)));g.strokeStyle=s.getPropertyValue(col);g.lineWidth=6;g.stroke()});
+}
+
+function onData(c,e){
+ if(!sid)return;
+ const x=e.target.value,hex=[...new Uint8Array(x.buffer,x.byteOffset,x.byteLength)].map(v=>v.toString(16).padStart(2,'0')).join('');
+ const t=Date.now();buf.push([t,c,hex]);
+ if(live.feed(t,c,hex))draw(live.curves.at(-1).values,live.curves.at(-2)?.values||[]);
+ const s=live.strokes.get(live.last)||{},o=live.now;
+ $('m').innerHTML=[['pociągnięcia',live.last],['krzywe',live.curves.length],['metry',o.dist],['spm',o.spm],['W',s.power_W],['drag',o.drag]].map(([k,v])=>`<div><b>${v??'–'}</b>${k}</div>`).join('');
+}
+
+async function flush(){
+ if(!buf.length)return;
+ const items=buf.splice(0);
+ try{await req('p','readwrite',s=>s.add({sid,items}))}catch(e){buf.unshift(...items);say('Błąd zapisu: '+e.message)}
+}
+
+async function subscribe(){
+ const srv=await dev.gatt.connect();
+ const svc=await srv.getPrimaryService(U('0030'));
+ const missing=[];
+ for(const c of CH){try{const ch=await svc.getCharacteristic(U(c));ch.addEventListener('characteristicvaluechanged',e=>onData(c,e));await ch.startNotifications()}catch{missing.push(c)}}
+ say(missing.includes('003d')?'Połączono, ale brak kanału krzywej siły (003D).':'Nagrywam. Nie blokuj ekranu i nie przełączaj aplikacji.'+(missing.length?' Brak kanałów: '+missing:''));
+}
+
+async function lost(){
+ for(let i=0;i<20&&sid;i++){
+  say('Rozłączono, łączę ponownie…');
+  await new Promise(r=>setTimeout(r,3000));
+  if(!sid)return;
+  try{return await subscribe()}catch{}
+ }
+ if(sid)say('Nie udało się połączyć. Naciśnij „Zakończ” i zacznij od nowa.');
+}
+
+$('go').onclick=async()=>{
+ if(!navigator.bluetooth)return say('Ta przeglądarka nie obsługuje Bluetooth. Na iPhonie otwórz stronę w Bluefy.');
+ try{
+  dev=await navigator.bluetooth.requestDevice({filters:[{namePrefix:'PM5'}],optionalServices:[U('0030')]});
+  await open;
+  sid=Date.now();live=decoder();buf=[];
+  await req('s','readwrite',s=>s.put({id:sid}));
+  dev.addEventListener('gattserverdisconnected',lost);
+  await subscribe();
+  timer=setInterval(flush,1000);
+  $('go').disabled=true;$('stop').disabled=false;
+  try{navigator.bluetooth.setScreenDimEnabled?.(true);await navigator.wakeLock?.request('screen')}catch{}
+ }catch(e){sid=null;say('Nie połączono: '+e.message+'. Włącz PM5, wejdź w Connect i spróbuj ponownie.')}
+};
+
+$('stop').onclick=async()=>{
+ clearInterval(timer);await flush();
+ dev.removeEventListener('gattserverdisconnected',lost);sid=null;dev.gatt.disconnect();
+ location.reload();
+};
+
+async function save(id,kind){
+ const chunks=await req('p','readonly',s=>s.index('sid').getAll(id));
+ const d=decoder(),raw=chunks.flatMap(c=>c.items);raw.forEach(r=>d.feed(...r));
+ const strokes=[...d.strokes.values()];
+ let text;
+ if(kind=='json')text=JSON.stringify({start:new Date(id),strokes,curves:d.curves,raw});
+ else{
+  const cols=[...new Set(strokes.flatMap(Object.keys))];
+  const curve=k=>d.curves.filter(c=>c.stroke===k).map(c=>c.values.join(' ')).join(' | ');
+  text=[[...cols,'force_curve'].join(';'),...strokes.map(s=>[...cols.map(k=>s[k]??''),curve(s.stroke)].join(';'))].join('\n');
+ }
+ const f=new File([text],`pm5-${id}.${kind}`,{type:kind=='json'?'application/json':'text/csv'});
+ if(navigator.canShare?.({files:[f]}))return navigator.share({files:[f]}).catch(()=>{});
+ const a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=f.name;a.click();
+}
+
+open.then(async()=>{
+ const all=await req('s','readonly',s=>s.getAll());
+ for(const {id} of all.reverse()){
+  const li=document.createElement('li');li.append(new Date(id).toLocaleString('pl'),document.createElement('br'));
+  for(const k of ['csv','json']){const b=document.createElement('button');b.textContent='Eksportuj '+k.toUpperCase();b.onclick=()=>save(id,k);li.append(b)}
+  $('h').append(li);
+ }
+}).catch(()=>say('Nie mogę otworzyć pamięci przeglądarki. Wyłącz tryb prywatny.'));
+</script>
+</body>
+</html>
